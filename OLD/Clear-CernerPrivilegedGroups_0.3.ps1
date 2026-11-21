@@ -1,0 +1,187 @@
+<#
+    Rules.
+    1. Default List is always persisted. Period. 
+    2. Will not remove users/groups without a dedicated config file present at script run. 
+    3. Process against a nonGC for fastest processing.
+#>
+<#
+[CmdletBinding(DefaultParameterSetName="Run")]
+param(
+    [Parameter(Mandatory=$false,ParameterSetName="Run",HelpMessage="Specifies to remove accounts from administrative groups")]
+    [switch]$Execute,
+
+    [Parameter(Mandatory=$false,ParameterSetName="Config",HelpMessage="Specifies to export the confguration.")]
+    [switch]$ExportConfig,
+
+    [Parameter(Mandatory=$false,ParameterSetName="Config",HelpMessage="Specifies to export the default config to file. Will confirm.")]
+    [switch]$BuildFromCurrent,
+
+    [Parameter(Mandatory=$false,ParameterSetName="Config",HelpMessage="Specifies to export the current domain group memberships to config. Will confirm.")]
+    [switch]$RestoreDefaultConfig,
+
+    [Parameter(Mandatory=$false,ParameterSetName="Config",HelpMessage="Specifies to add a new user to the specified group. Hashtable ( Group = Users ).")]
+    [HashTable[]]$AddPersistentToGroup
+)
+#>
+
+# Domain Info
+$DomainObj = Get-ADDomain -Current LocalComputer
+$DomainSid = $DomainObj.DomainSid.Value
+$DomainController = (Get-ADDomainController -Discover -DomainName $DomainObj.DnsRoot).Hostname[0] ## TODO: Get a Non-GC instead?
+$AdminSid = [System.Security.Principal.SecurityIdentifier]::new( "$DomainSid-500" ) 
+$GuestSid = [System.Security.Principal.SecurityIdentifier]::new( "$DomainSid-501" ) 
+# Variables
+$ConfigPath = "$PSScriptRoot\PersistentAdminsConfig.json"
+$ScriptConfig = $null
+$LiveCheckData = @{}
+$ConfigData = @{}
+
+# Semi-Compressed JSON Data
+$DefaultConfig = '{
+    "Administrators":  ["Domain Admins","Enterprise Admins","Administrator"],
+    "Domain Admins":  ["Administrator"],
+    "Enterprise Admins":  ["Administrator"],
+    "Schema Admins":  [],
+    "Account Operators":  [],
+    "Backup Operators":  [],
+    "Print Operators":  [],
+    "Replicator":  [],
+    "Server Operators":  [],
+    "Allowed RODC Password Replication Group":  [],
+    "Cryptographic Operators":  [],
+    "Certificate Service DCOM Access":  [],
+    "DnsAdmins":  [],
+    "Guests":  ["Guest","Domain Guests"],
+    "Incoming Forest Trust Builders":  [],
+    "gaPrivElevateADAdmins*": []
+}'
+
+#region Load the Config
+if( Test-Path -Path $ConfigPath )
+{ 
+    $ScriptConfig = Get-Content -Path $ConfigPath -ErrorAction Ignore | ConvertFrom-Json -ErrorAction Ignore
+}
+
+if( !$ScriptConfig )
+{
+    $ScriptConfig = $DefaultConfig | ConvertFrom-Json -ErrorAction Stop
+}
+#endregion Load the Config
+
+#region ExportConfig Parameter
+if( $PSBoundParameters.ContainsKey("ExportConfig") -and $ExportConfig )
+{
+    if( $RestoreDefaultConfig )
+    {
+        $ScriptConfig = $DefaultConfig | ConvertFrom-Json -ErrorAction Stop
+    }
+    elseif( $BuildFromCurrent )
+    {
+        ## TODO: Build from Current domain configuration
+    }
+    elseif( $AddPersistentToGroup )
+    {
+        # Check for empty keys
+        if( $AddPersistentToGroup.Keys.Count -lt 1 )
+        {
+            throw "Cannot add new groups/principals to the config without a group name. Please provide a hash table with the group name as the key."
+        }
+        
+        # Check for empty values
+        if( $AddPersistentToGroup.Values.Count -lt 1 )
+        {
+            throw "Cannot add new groups/principals to the config without a prinicpal name. Please provide a hash table with the principal name as the value."
+        }
+
+        ## TODO: Add users to the config
+    }
+
+        # Export the config no matter what.
+        Write-Output -InputObject "Exported script config to '$ConfigPath'"
+        ## TODO: Logging - "Exported script config to '$ConfigPath'" >> $LogFile
+        
+        $ScriptConfig | ConvertTo-Json -Depth 2 | Out-File -FilePath $ConfigPath
+        return $null # Exit the script.
+}
+#endregion ExportConfig Parameter
+
+# Add the defaults to the ScriptConfig. This prevents cases where the Administrator group is stripped out or a privileged group is not checked. 
+## TODO: What about "special" groups?
+foreach( $DefaultConfigGroup in $DefaultConfig.Keys )
+{
+    if( !$ScriptConfig.ContainsKey($DefaultConfigGroup) )
+    {
+        $ScriptConfig.Add( $DefaultConfigGroup, $DefaultConfig.$DefaultConfigGroup )
+    }
+}
+
+# Clone ScriptConfig into WorkingConfig and resolve the group members.
+foreach( $ScriptConfigGroup in $ScriptConfig.psobject.Properties.Name )
+{
+    $GroupLookupLDAPFilter = "(&(objectClass=group)(sAMAccountName=$ScriptConfigGroup))"
+    $TargetGroup = Get-ADGroup -LDAPFilter $GroupLookupLDAPFilter -Server $DomainController -Properties sAMAccountName,DistinguishedName,members
+    $TargetGroupMembers = [System.Collections.Generic.List[object]]::new()
+    $CheckGroupMembers = [System.Collections.Generic.List[object]]::new()
+
+    if( $TargetGroup -is [System.Collections.ICollection] )
+    {
+        throw "Too many values returned - Please review the group name '$ScriptConfigGroup'"
+    }
+    else
+    {
+        # Resolve members based on live domain 
+        foreach( $Member in $TargetGroup.members )
+        {
+            $TargetGroupMembers.AddRange( (Get-ADObject -Filter "DistinguishedName -eq '$Member'" -Properties Name,sAMAccountName,UserPrincipalName) -as [System.Array] )
+        }
+        $LiveCheckData.Add( $TargetGroup.sAMAccountName,$TargetGroupMembers )
+
+        # Resolve members based on config
+        foreach( $CheckMember in $ScriptConfig.$ScriptConfigGroup )
+        {
+            switch( $CheckMember )
+            {
+                "Administrator" { $CheckMemberObj = Get-ADUser -Filter "objectSid -eq '$AdminSid'" }
+                "Guest" { $CheckMemberObj = Get-ADUser -Filter "objectSid -eq '$GuestSid'" }
+                default { 
+                    $CheckMemberLdapFilter = "(&(|(objectClass=user)(objectClass=computer)(objectClass=group))(|(sAMAccountName=$CheckMember)(UserPrincipalName=$CheckMember)(Name=$CheckMember)))"
+                    $CheckMemberObj = Get-ADObject -LDAPFilter $CheckMemberLdapFilter
+                }
+            }
+
+            if( !$CheckMemberObj )
+            {
+                throw "Unable to lookup specified user '$CheckMember' in '$ScriptConfigGroup' - No values returned"
+            }
+            else
+            {
+                $CheckGroupMembers.AddRange( $CheckMemberObj -as [System.Array] )
+            }
+        }
+        $ConfigData.Add( $TargetGroup.sAMAccountName,$CheckGroupMembers )
+    }
+}
+
+foreach( $ConfigDataGroup in $ConfigData.Keys )
+{
+    $GroupCompare = Compare-Object -ReferenceObject $ConfigData.$ConfigDataGroup -DifferenceObject $LiveCheckData.$ConfigDataGroup
+
+    if( $GroupCompare.SideIndicator -contains "=>" )
+    {
+        Write-Host -Object "$ConfigDataGroup in domain $($DomainObj.DnsRoot) contains members to be removed"
+        if( $GroupCompare -is [System.Collections.ICollection] )
+        {
+            foreach( $GroupCompareItem in $GroupCompare )
+            {
+                if( $GroupCompareItem.SideIndicator -eq '=>' )
+                {
+                    Write-Host -Object "`t$($GroupCompareItem.InputObject.DistinguishedName)"
+                }
+            }
+        }
+        else
+        {
+            Write-Host -Object "`t$($GroupCompare.InputObject.DistinguishedName)"
+        }
+    }
+}
