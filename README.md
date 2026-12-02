@@ -161,3 +161,8 @@ guidance.
   organization-specific hard coding.
 - Removal operations target direct members by distinguished name to avoid
   ambiguous display-name lookups.
+
+## AI Disclosure
+- The original version of the script was 100% human written.
+- Updates to bring it up today have involved working with Claude and GitHub Copilot.
+- Any "full" releases will have been tested and manually reviewed before release is finalized. 
